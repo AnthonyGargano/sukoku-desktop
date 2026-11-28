@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"sudoku/internal/sudoku"
 )
 
 // useDirs points the store at temporary directories for the duration of the test.
@@ -232,6 +234,96 @@ func TestLoad_RejectsOversizedFile(t *testing.T) {
 	lb := Load()
 	if len(lb["Easy"]) != 0 {
 		t.Fatal("oversized file should be ignored")
+	}
+}
+
+func TestAdd_TieBreaksByHintsBeforeErrors(t *testing.T) {
+	lb := Leaderboard{}
+	Add(lb, "Hard", Score{Seconds: 100, Hints: 2, Errors: 0})
+	Add(lb, "Hard", Score{Seconds: 100, Hints: 0, Errors: 3})
+	Add(lb, "Hard", Score{Seconds: 99, Hints: 3, Errors: 4})
+	got := lb["Hard"]
+	if got[0].Seconds != 99 || got[1].Hints != 0 || got[2].Hints != 2 {
+		t.Fatalf("want time first, then fewer hints: %+v", got)
+	}
+}
+
+func TestSave_RoundTripsHints(t *testing.T) {
+	useDirs(t)
+	lb := Load()
+	Add(lb, "Easy", Score{Seconds: 30, Hints: 2})
+	if err := Save(lb); err != nil {
+		t.Fatal(err)
+	}
+	if got := Load()["Easy"][0].Hints; got != 2 {
+		t.Fatalf("Hints = %d after reload, want 2", got)
+	}
+}
+
+func TestGame_SaveLoadDelete(t *testing.T) {
+	useDirs(t)
+	if g, err := LoadGame(); g != nil || err != nil {
+		t.Fatalf("no saved game: got (%v, %v), want (nil, nil)", g, err)
+	}
+
+	g := sudoku.NewGame(sudoku.Easy, sudoku.CheckConflicts)
+	if err := SaveGame(g.State()); err != nil {
+		t.Fatalf("SaveGame: %v", err)
+	}
+	if err := SaveGame(g.State()); err != nil { // overwrite
+		t.Fatalf("SaveGame overwrite: %v", err)
+	}
+	got, err := LoadGame()
+	if err != nil || got == nil {
+		t.Fatalf("LoadGame: (%v, %v)", got, err)
+	}
+	if got.Difficulty() != sudoku.Easy || got.Mode() != sudoku.CheckConflicts || !got.Paused() {
+		t.Error("restored game should keep its difficulty and checking mode and start paused")
+	}
+	for r := 0; r < sudoku.Size; r++ {
+		for c := 0; c < sudoku.Size; c++ {
+			if got.Value(r, c) != g.Value(r, c) {
+				t.Fatalf("cell (%d,%d) differs after reload", r, c)
+			}
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(GamePath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "current_game.json" {
+			t.Errorf("unexpected file left behind: %s", e.Name())
+		}
+	}
+
+	if err := DeleteGame(); err != nil {
+		t.Fatalf("DeleteGame: %v", err)
+	}
+	if err := DeleteGame(); err != nil {
+		t.Fatalf("deleting a missing game should succeed: %v", err)
+	}
+	if g, err := LoadGame(); g != nil || err != nil {
+		t.Fatalf("after delete: got (%v, %v), want (nil, nil)", g, err)
+	}
+}
+
+func TestLoadGame_RejectsBadFiles(t *testing.T) {
+	useDirs(t)
+	huge := make([]byte, maxFileBytes+10)
+	for name, data := range map[string][]byte{
+		"corrupt":   []byte("{not json"),
+		"null":      []byte("null"),
+		"invalid":   []byte(`{"version":1,"difficulty":"Easy"}`),
+		"oversized": huge,
+	} {
+		if err := os.WriteFile(GamePath(), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if g, err := LoadGame(); g != nil || err == nil {
+			t.Errorf("%s: got (%v, %v), want an error", name, g, err)
+		}
 	}
 }
 

@@ -1,9 +1,10 @@
-// Package store persists per-user data: the leaderboard and the location of
-// the app data directory (also used for logs).
+// Package store persists per-user data: the leaderboard, the game in
+// progress, and the location of the app data directory (also used for logs).
 package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"sudoku/internal/sudoku"
 )
 
 // MaxScores is how many scores are kept per difficulty.
@@ -32,6 +35,7 @@ var (
 type Score struct {
 	Seconds    int       `json:"seconds"`
 	Errors     int       `json:"errors"`
+	Hints      int       `json:"hints"`
 	FinishedAt time.Time `json:"finished_at"`
 }
 
@@ -124,47 +128,104 @@ func Load() Leaderboard {
 	return lb
 }
 
-// Save writes the leaderboard atomically (temp file + rename) so a crash
-// mid-write cannot destroy existing scores.
+// writeAtomic writes data via a temp file + rename so a crash mid-write
+// cannot destroy the previous contents.
+func writeAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+"-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmpName)
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// Save writes the leaderboard atomically.
 func Save(lb Leaderboard) error {
 	b, err := json.MarshalIndent(lb, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode leaderboard: %w", err)
 	}
-	path := Path()
-	tmp, err := os.CreateTemp(filepath.Dir(path), "sudoku_scores-*.tmp")
-	if err != nil {
-		return fmt.Errorf("save leaderboard: %w", err)
-	}
-	tmpName := tmp.Name()
-	_, werr := tmp.Write(b)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil {
-		_ = os.Remove(tmpName)
-		if werr != nil {
-			return fmt.Errorf("save leaderboard: %w", werr)
-		}
-		return fmt.Errorf("save leaderboard: %w", cerr)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	if err := writeAtomic(Path(), b); err != nil {
 		return fmt.Errorf("save leaderboard: %w", err)
 	}
 	return nil
 }
 
 // Add inserts a score, keeping the best MaxScores (fastest first, then
-// fewest errors, then earliest).
+// fewest hints, then fewest errors, then earliest).
 func Add(lb Leaderboard, diff string, s Score) {
 	arr := append(append([]Score(nil), lb[diff]...), s)
 	sort.SliceStable(arr, func(i, j int) bool {
-		if arr[i].Seconds == arr[j].Seconds {
-			return arr[i].Errors < arr[j].Errors
+		a, b := arr[i], arr[j]
+		if a.Seconds != b.Seconds {
+			return a.Seconds < b.Seconds
 		}
-		return arr[i].Seconds < arr[j].Seconds
+		if a.Hints != b.Hints {
+			return a.Hints < b.Hints
+		}
+		return a.Errors < b.Errors
 	})
 	if len(arr) > MaxScores {
 		arr = arr[:MaxScores]
 	}
 	lb[diff] = arr
+}
+
+// GamePath is where the game in progress is saved.
+func GamePath() string {
+	return filepath.Join(DataDir(), "current_game.json")
+}
+
+// SaveGame writes the game in progress atomically.
+func SaveGame(s sudoku.State) error {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return fmt.Errorf("encode game: %w", err)
+	}
+	if err := writeAtomic(GamePath(), b); err != nil {
+		return fmt.Errorf("save game: %w", err)
+	}
+	return nil
+}
+
+// LoadGame restores the saved game in progress. It returns (nil, nil) when
+// there is none, and an error when the file is unreadable or invalid.
+func LoadGame() (*sudoku.Game, error) {
+	data, err := readCapped(GamePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load game: %w", err)
+	}
+	var s sudoku.State
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("load game: %w", err)
+	}
+	g, err := sudoku.Restore(s)
+	if err != nil {
+		return nil, fmt.Errorf("load game: %w", err)
+	}
+	return g, nil
+}
+
+// DeleteGame removes the saved game, if any.
+func DeleteGame() error {
+	if err := os.Remove(GamePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("delete saved game: %w", err)
+	}
+	return nil
 }

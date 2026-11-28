@@ -177,6 +177,39 @@ func MakeUniquePuzzleFast(targetClues int) (Grid, Grid) {
 	}
 }
 
+// maxGradeAttempts bounds MakePuzzle. Even Medium, the rarest grade, fits in
+// roughly 1 attempt in 100, and each attempt takes well under a millisecond.
+const maxGradeAttempts = 2000
+
+// fitsDifficulty reports whether a puzzle needing technique t suits a
+// difficulty. Easy needs only singles; Medium needs pointing pairs, box/line
+// reduction or naked pairs but is always solvable with them (so hints never
+// run dry); Hard needs at least those techniques and often more.
+func fitsDifficulty(difficulty string, t Technique) bool {
+	switch difficulty {
+	case Easy:
+		return t <= TechHiddenSingle
+	case Hard:
+		return t >= TechPointing
+	default:
+		return t >= TechPointing && t <= TechNakedPair
+	}
+}
+
+// MakePuzzle returns a unique puzzle with at most CluesFor(difficulty) givens
+// whose grade fits the difficulty. If no attempt fits within
+// maxGradeAttempts, the last attempt is returned anyway.
+func MakePuzzle(difficulty string) (Grid, Grid) {
+	var p, s Grid
+	for i := 0; i < maxGradeAttempts; i++ {
+		p, s = MakeUniquePuzzleFast(CluesFor(difficulty))
+		if fitsDifficulty(difficulty, Grade(p)) {
+			return p, s
+		}
+	}
+	return p, s
+}
+
 // carveUniquePuzzle removes symmetric pairs first, then single cells, keeping
 // only removals that preserve a unique solution.
 func carveUniquePuzzle(targetClues int) (Grid, Grid) {
