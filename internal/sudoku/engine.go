@@ -1,10 +1,15 @@
-package main
+// Package sudoku holds the Fyne-free game logic: puzzle generation, solving,
+// hints and the Game model that enforces the rules.
+package sudoku
 
 import (
 	"math/rand"
 )
 
 const size = 9
+
+// Size is the board edge length.
+const Size = size
 
 // Grid is the Sudoku board type.
 type Grid [size][size]int
@@ -128,4 +133,3 @@ func MakeUniquePuzzle(targetClues int) (puzzle Grid, solution Grid) {
 		}
 	}
 }
-

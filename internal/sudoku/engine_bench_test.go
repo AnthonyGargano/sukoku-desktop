@@ -1,4 +1,4 @@
-package main
+package sudoku
 
 import (
 	"testing"
@@ -31,5 +31,3 @@ func BenchmarkSolveCount_Unique_Masked(b *testing.B) {
 		_ = SolveCountMasked(&g, 1)
 	}
 }
-
-

@@ -1,9 +1,8 @@
-package main
+package sudoku
 
 import (
 	"math/bits"
 	"math/rand"
-	"time"
 )
 
 const fullMask = 0x3FE // bits 1..9 set
@@ -54,7 +53,7 @@ func SolveCountMasked(g *Grid, limit int) int {
 			c := empties[i][1]
 			mask := uint16(fullMask) ^ (rows[r] | cols[c] | boxes[boxIndex(r, c)])
 			if mask == 0 {
-				continue
+				return false // an empty cell with no candidates is a dead end
 			}
 			b := bits.OnesCount16(mask)
 			if b < bestBits {
@@ -164,71 +163,81 @@ func GenerateSolvedFast() Grid {
 	return GenerateSolved()
 }
 
-// MakeUniquePuzzleFast removes cells with uniqueness check using masked solver and symmetry pairs.
+// MakeUniquePuzzleFast returns a uniquely-solvable puzzle with at most
+// targetClues givens. Greedy removal can stop above the target, so it retries
+// with a fresh grid until the target is met. Each attempt takes a few
+// milliseconds; in measurements, 25 clues was reached on the first attempt in
+// nearly every run.
 func MakeUniquePuzzleFast(targetClues int) (Grid, Grid) {
-	start := time.Now()
+	for {
+		p, solved := carveUniquePuzzle(targetClues)
+		if countClues(&p) <= targetClues {
+			return p, solved
+		}
+	}
+}
+
+// carveUniquePuzzle removes symmetric pairs first, then single cells, keeping
+// only removals that preserve a unique solution.
+func carveUniquePuzzle(targetClues int) (Grid, Grid) {
 	solved := GenerateSolvedFast()
 	p := solved.Clone()
 	goalRemove := 81 - targetClues
-	// symmetric indices
-	idxs := rand.Perm(81)
 	removed := 0
-	maxFailures := 200
-	fails := 0
-	for _, idx := range idxs {
-		if removed >= goalRemove || fails > maxFailures {
-			break
-		}
-		r := idx / 9
-		c := idx % 9
-		r2 := 8 - r
-		c2 := 8 - c
-		if p[r][c] == 0 && p[r2][c2] == 0 {
-			continue
-		}
-		s1, s2 := p[r][c], p[r2][c2]
-		p[r][c] = 0
-		if r2 != r || c2 != c {
-			p[r2][c2] = 0
-		}
-		test := p.Clone()
-		if SolveCountMasked(&test, 2) == 1 {
-			if r2 == r && c2 == c {
-				removed += 1
-			} else {
-				removed += 2
-			}
-		} else {
-			p[r][c] = s1
-			p[r2][c2] = s2
-			fails++
-		}
-	}
-	// final uniqueness check; if failed (too many fails), fall back to legacy removal refinement
-	final := p.Clone()
-	if SolveCountMasked(&final, 2) == 1 {
-		return p, solved
-	}
-	// fallback refinement pass
-	order := rand.Perm(81)
-	for _, idx := range order {
+
+	// idx and 80-idx are 180° rotations of each other; 40 is the centre cell.
+	for _, idx := range rand.Perm(41) {
 		if removed >= goalRemove {
 			break
 		}
-		r := idx / 9
-		c := idx % 9
+		r, c := idx/9, idx%9
+		r2, c2 := 8-r, 8-c
+		pair := r2 != r || c2 != c
+		if pair && removed+2 > goalRemove {
+			continue
+		}
+		s1, s2 := p[r][c], p[r2][c2]
+		p[r][c], p[r2][c2] = 0, 0
+		test := p.Clone()
+		if SolveCountMasked(&test, 2) == 1 {
+			if pair {
+				removed += 2
+			} else {
+				removed++
+			}
+		} else {
+			p[r][c], p[r2][c2] = s1, s2
+		}
+	}
+
+	for _, idx := range rand.Perm(81) {
+		if removed >= goalRemove {
+			break
+		}
+		r, c := idx/9, idx%9
 		if p[r][c] == 0 {
 			continue
 		}
 		save := p[r][c]
 		p[r][c] = 0
 		test := p.Clone()
-		if SolveCountMasked(&test, 2) != 1 {
+		if SolveCountMasked(&test, 2) == 1 {
+			removed++
+		} else {
 			p[r][c] = save
 		}
 	}
-	if time.Since(start) > 2*time.Second {
-		return MakeUniquePuzzle(targetClues)
-	}
 	return p, solved
+}
+
+func countClues(g *Grid) int {
+	n := 0
+	for r := 0; r < size; r++ {
+		for c := 0; c < size; c++ {
+			if g[r][c] != 0 {
+				n++
+			}
+		}
+	}
+	return n
 }

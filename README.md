@@ -77,7 +77,7 @@ Simply double-click the built executable, or run it from a terminal:
 ./sudoku       # macOS / Linux
 ```
 
-The leaderboard is saved as `sudoku_scores.json` next to the executable. Logs are written to a `logs/` directory alongside it.
+The leaderboard is saved as `sudoku_scores.json`, and logs are written to a `logs/` folder, both under `%APPDATA%\Sudoku` on Windows (your OS user config directory elsewhere). If that location is unavailable, the app falls back to the folder containing the executable. Scores from older versions stored next to the executable are still read.
 
 ---
 
@@ -107,16 +107,18 @@ The leaderboard is saved as `sudoku_scores.json` next to the executable. Logs ar
 
 ```
 .
-├── main.go                   # Entry point; initialises logging and panic recovery
-├── ui.go                     # Fyne UI, app state, game logic, highlights, timer
-├── engine.go                 # Core Grid type, basic backtracking solver & generator
-├── engine_opt.go             # Optimised bitmask solver (MRV) + fast puzzle generator
-├── engine_accuracy_test.go   # Uniqueness and correctness tests
-├── engine_bench_test.go      # Benchmark tests
-├── hint.go                   # Logical hint engine (naked/hidden singles)
-├── leaderboard.go            # Score persistence (JSON)
-├── logging.go                # Rotating file logger with gzip compression
-└── theme_custom.go           # Custom Fyne theme (Medium dark variant)
+├── main.go                         # Entry point; initialises logging and panic recovery
+├── ui.go                           # Fyne UI: renders the Game model, handles input and timer
+├── theme_custom.go                 # Custom Fyne theme (Medium dark variant)
+└── internal/
+    ├── sudoku/
+    │   ├── game.go                 # Game model: entries, notes, mistakes, hints, pause, scoring
+    │   ├── engine.go               # Core Grid type, basic backtracking solver & generator
+    │   ├── engine_opt.go           # Optimised bitmask solver (MRV) + fast puzzle generator
+    │   ├── hint.go                 # Logical hint engine (naked/hidden singles)
+    │   └── *_test.go               # Unit, property and benchmark tests
+    ├── store/store.go              # Leaderboard persistence (atomic JSON save, bounded load)
+    └── applog/applog.go            # Daily log file with gzip archiving and retention
 ```
 
 ---

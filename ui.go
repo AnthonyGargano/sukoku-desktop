@@ -1,8 +1,9 @@
 package main
 
 import (
+	"errors"
 	"image/color"
-	"math/rand"
+	"log"
 	"strconv"
 	"time"
 
@@ -14,16 +15,21 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+
+	"sudoku/internal/store"
+	"sudoku/internal/sudoku"
 )
+
+const size = sudoku.Size
 
 /* ===========================
    UI data structures
    =========================== */
 
+// UICell holds the canvas objects for one board cell. All game state lives
+// in sudoku.Game; renderBoard copies it onto these objects.
 type UICell struct {
 	row, col int
-	value    int
-	fixed    bool
 
 	bg  *canvas.Rectangle // white cell background + border
 	txt *canvas.Text      // big digit
@@ -69,26 +75,26 @@ type AppState struct {
 	// core board widgets
 	grid        *fyne.Container // absolute board layer: cells + note texts
 	boardView   *fyne.Container // grid + thick lines
-	pausedLayer *fyne.Container // overlay
+	pausedLayer *fyne.Container // overlay that hides the board while paused
 
 	// data
+	game     *sudoku.Game
 	cells    [][]*UICell
 	selected *UICell
 
-	// timer
+	// clock
 	timerLabel *widget.Label
 	btnPause   *widget.Button
-	seconds    int
 	ticker     *time.Ticker
-	tickerQuit chan struct{}
 
-	// errors & hints
+	// status, hints, notes
 	errorsLabel *widget.Label
-	errorsCount int
 	btnHint     *widget.Button
 	btnNotes    *widget.Button
+	btnNew      *widget.Button
 	notesOn     bool
-	hintsLeft   int
+	generating  bool
+	flashTimer  *time.Timer // pending end-of-flash refresh; replaced on each wrong entry
 
 	// difficulty & palette
 	diff        *widget.Select
@@ -97,7 +103,7 @@ type AppState struct {
 
 	// leaderboard
 	lbView LabelLike
-	lb     Leaderboard
+	lb     store.Leaderboard
 
 	// theme
 	themeSelect *widget.Select
@@ -115,15 +121,10 @@ type AppState struct {
 	hlSelected  color.NRGBA
 	wrongFlash  color.NRGBA
 	wrongCellBg color.NRGBA // persistent tint for incorrect entries
+	wrongColor  color.NRGBA // digit color for incorrect entries
 	userColor   color.NRGBA
 	givenColor  color.NRGBA
 	noteColor   color.NRGBA
-
-	// current solution/puzzle
-	solution Grid
-
-	// game state
-	gameOver bool
 }
 
 // LabelLike lets us swap a label for richer views later.
@@ -153,7 +154,8 @@ func NewAppState(a fyne.App, w fyne.Window) *AppState {
 	s.hlSame = color.NRGBA{220, 240, 228, 255}
 	s.hlSelected = color.NRGBA{0, 114, 206, 80}
 	s.wrongFlash = color.NRGBA{230, 90, 90, 150}
-	s.wrongCellBg = color.NRGBA{255, 210, 210, 255}
+	s.wrongCellBg = color.NRGBA{255, 205, 205, 255}
+	s.wrongColor = color.NRGBA{176, 30, 30, 255}
 	s.userColor = color.NRGBA{25, 25, 25, 255}
 	s.givenColor = color.NRGBA{20, 20, 20, 255}
 	s.noteColor = color.NRGBA{50, 50, 60, 255}
@@ -163,7 +165,7 @@ func NewAppState(a fyne.App, w fyne.Window) *AppState {
 
 // Build creates the whole UI tree and returns it.
 func (s *AppState) Build() fyne.CanvasObject {
-	s.lb = loadLB() // from leaderboard.go
+	s.lb = store.Load()
 
 	s.buildBoard()
 	top := s.makeTopBar()
@@ -191,10 +193,10 @@ func (s *AppState) Build() fyne.CanvasObject {
 
 func (s *AppState) makeTopBar() *fyne.Container {
 	// difficulty
-	s.diff = widget.NewSelect([]string{"Easy", "Medium", "Hard"}, nil)
-	s.diff.SetSelected("Medium")
-	s.diff.OnChanged = func(_ string) {
-		s.updateLBView()
+	s.diff = widget.NewSelect([]string{sudoku.Easy, sudoku.Medium, sudoku.Hard}, nil)
+	s.diff.SetSelected(sudoku.Medium)
+	s.diff.OnChanged = func(v string) {
+		s.updateLBView(v)
 	}
 
 	// theme select
@@ -207,20 +209,18 @@ func (s *AppState) makeTopBar() *fyne.Container {
 	s.btnPause = widget.NewButton("Pause", func() { s.onPause() })
 	s.btnPause.Importance = widget.HighImportance
 
-	// errors — use canvas.Text so it stays white on the dark bar
-	s.errorsLabel = widget.NewLabel("Errors: 0")
+	s.errorsLabel = widget.NewLabel("Errors: 0/" + strconv.Itoa(sudoku.MaxErrors))
 
 	// hint & notes
-	s.hintsLeft = 3
-	s.btnHint = widget.NewButton("Hint (3)", func() { s.onHint() })
+	s.btnHint = widget.NewButton("Hint ("+strconv.Itoa(sudoku.MaxHints)+")", func() { s.onHint() })
 	s.btnHint.Importance = widget.HighImportance
 
 	s.btnNotes = widget.NewButton("Notes: OFF", func() { s.onNotesToggle() })
 	s.btnNotes.Importance = widget.MediumImportance
 
 	// new puzzle
-	btnNew := widget.NewButton("New", func() { s.onNewGame() })
-	btnNew.Importance = widget.HighImportance
+	s.btnNew = widget.NewButton("New", func() { s.onNewGame() })
+	s.btnNew.Importance = widget.HighImportance
 
 	// widget.Label naturally renders white text because the app uses DarkTheme.
 	return container.NewHBox(
@@ -236,7 +236,7 @@ func (s *AppState) makeTopBar() *fyne.Container {
 		widget.NewSeparator(),
 		s.btnNotes,
 		widget.NewSeparator(),
-		btnNew,
+		s.btnNew,
 	)
 }
 
@@ -282,7 +282,13 @@ func (s *AppState) buildBoard() {
 			wc := s.cellPx
 			hc := s.cellPx
 
-			tc := newTapCell(cl, func(sel *UICell) { s.selected = sel; s.refreshHighlights() })
+			tc := newTapCell(cl, func(sel *UICell) {
+				if s.game == nil || s.game.Paused() {
+					return
+				}
+				s.selected = sel
+				s.refreshHighlights()
+			})
 			tc.Resize(fyne.NewSize(wc, hc))
 			tc.Move(fyne.NewPos(x0, y0))
 
@@ -364,11 +370,13 @@ func (s *AppState) buildBoard() {
 	s.boardView = container.NewMax(spacer, s.grid, lines)
 	s.boardView.Resize(s.boardSize)
 
-	// paused overlay
-	overlay := canvas.NewText("PAUSED", color.NRGBA{50, 50, 50, 255})
+	// paused overlay: opaque, so the board cannot be read while the clock is stopped
+	shade := canvas.NewRectangle(color.NRGBA{235, 235, 235, 255})
+	shade.SetMinSize(s.boardSize)
+	overlay := canvas.NewText("PAUSED", color.NRGBA{60, 60, 60, 255})
 	overlay.TextSize = 28
 	overlay.Alignment = fyne.TextAlignCenter
-	s.pausedLayer = container.NewCenter(overlay)
+	s.pausedLayer = container.NewStack(shade, container.NewCenter(overlay))
 	s.pausedLayer.Hide()
 }
 
@@ -380,23 +388,19 @@ func (s *AppState) setTheme(name string) {
 	switch name {
 	case "Dark":
 		s.app.Settings().SetTheme(theme.DarkTheme())
-		s.bgWhite = color.NRGBA{255, 255, 255, 255}
 		s.hlRowCol = color.NRGBA{45, 55, 70, 255}
 		s.hlSame = color.NRGBA{48, 70, 55, 255}
 		s.hlSelected = color.NRGBA{0, 114, 206, 90}
 		s.wrongFlash = color.NRGBA{180, 60, 60, 160}
-		s.wrongCellBg = color.NRGBA{120, 50, 50, 255}
 		s.userColor = color.NRGBA{30, 30, 35, 255}
 		s.givenColor = color.NRGBA{10, 10, 10, 255}
 		s.noteColor = color.NRGBA{40, 40, 45, 255}
 	case "Light":
 		s.app.Settings().SetTheme(theme.LightTheme())
-		s.bgWhite = color.NRGBA{255, 255, 255, 255}
 		s.hlRowCol = color.NRGBA{230, 242, 255, 255}
 		s.hlSame = color.NRGBA{225, 245, 230, 255}
 		s.hlSelected = color.NRGBA{0, 114, 206, 70}
 		s.wrongFlash = color.NRGBA{255, 120, 120, 160}
-		s.wrongCellBg = color.NRGBA{255, 210, 210, 255}
 		s.userColor = color.NRGBA{0, 0, 0, 255}
 		s.givenColor = color.NRGBA{30, 30, 30, 255}
 		s.noteColor = color.NRGBA{50, 50, 60, 255}
@@ -406,143 +410,162 @@ func (s *AppState) setTheme(name string) {
 		} else {
 			s.app.Settings().SetTheme(theme.LightTheme())
 		}
-		s.bgWhite = color.NRGBA{255, 255, 255, 255}
 		s.hlRowCol = color.NRGBA{220, 230, 245, 255}
 		s.hlSame = color.NRGBA{220, 240, 228, 255}
 		s.hlSelected = color.NRGBA{0, 114, 206, 80}
 		s.wrongFlash = color.NRGBA{230, 90, 90, 150}
-		s.wrongCellBg = color.NRGBA{100, 40, 40, 255}
 		s.userColor = color.NRGBA{25, 25, 25, 255}
 		s.givenColor = color.NRGBA{20, 20, 20, 255}
 		s.noteColor = color.NRGBA{50, 50, 60, 255}
 	}
+	// The board is white in every theme, so the wrong-entry tint is light red
+	// with a dark red digit everywhere (readable in all three themes).
+	s.bgWhite = color.NRGBA{255, 255, 255, 255}
+	s.wrongCellBg = color.NRGBA{255, 205, 205, 255}
+	s.wrongColor = color.NRGBA{176, 30, 30, 255}
 
 	// Re-apply colors on existing objects
-	for r := 0; r < size; r++ {
-		for c := 0; c < size; c++ {
-			cl := s.cells[r][c]
-			if cl == nil {
-				continue
-			}
-			cl.bg.FillColor = color.NRGBA{255, 255, 255, 255}
-			cl.bg.StrokeColor = color.NRGBA{0, 0, 0, 255}
-			cl.bg.Refresh()
-
-			if cl.fixed {
-				cl.txt.Color = s.givenColor
-			} else {
-				cl.txt.Color = s.userColor
-			}
-			cl.txt.Refresh()
-
-			for i := 1; i <= 9; i++ {
-				if cl.nT[i] != nil {
-					cl.nT[i].Color = s.noteColor
-					cl.nT[i].Refresh()
-				}
-			}
-		}
-	}
-	canvas.Refresh(s.grid)
-	s.refreshHighlights()
-	s.updatePalette()
+	s.renderBoard()
 }
 
 /* ===========================
-   Game control hooks
+   Game control
    =========================== */
 
-// main.go should call this after creating the window
+// Start builds the first game, applies the default theme and starts the clock.
+// main.go calls this after creating the window.
 func (s *AppState) Start() {
-	s.setTheme("Medium") // default
-	s.onNewGame()
-	s.startTimer()
+	s.setTheme("Medium")
+	s.onNewGame() // generates the first puzzle off the UI thread
+	s.startClock()
 }
 
-func (s *AppState) onNewGame() {
-	// map difficulty to clues
-	clues := 32
-	switch s.diff.Selected {
-	case "Easy":
-		clues = 40
-	case "Hard":
-		clues = 25
-	}
-	// use optimized puzzle generator
-	p, solved := MakeUniquePuzzleFast(clues)
-	s.solution = solved
-	s.errorsCount = 0
-	s.errorsLabel.SetText("Errors: 0/5")
-	s.gameOver = false
-	s.hintsLeft = 3
-	s.btnHint.SetText("Hint (3)")
-
-	// populate cells
-	for r := 0; r < size; r++ {
-		for c := 0; c < size; c++ {
-			v := p[r][c]
-			if v != 0 {
-				s.setCell(s.cells[r][c], v, true)
-			} else {
-				s.setCell(s.cells[r][c], 0, false)
-			}
-			// clear notes for new game
-			for i := 1; i <= 9; i++ {
-				if s.cells[r][c].nT[i] != nil {
-					s.cells[r][c].nT[i].Text = ""
-					s.cells[r][c].nT[i].Refresh()
-				}
-			}
-		}
-	}
+// startGame makes g the current game and resets all per-game UI state.
+func (s *AppState) startGame(g *sudoku.Game) {
+	s.game = g
 	s.selected = nil
-	s.refreshHighlights()
-	s.updatePalette()
-	// reset timer
-	s.stopTimer()
-	s.seconds = 0
-	s.timerLabel.SetText("00:00")
-	s.startTimer()
-	s.updateLBView()
+	s.pausedLayer.Hide()
+	s.btnPause.SetText("Pause")
+	s.renderBoard()
+	s.updateLBView(g.Difficulty())
 }
 
-// called by number palette or keyboard
-func (s *AppState) applyNumber(v int) {
-	if s.selected == nil || s.selected.fixed || s.pausedLayer.Visible() || s.gameOver {
+// onNewGame generates a puzzle off the UI thread (Hard can take a while) and
+// swaps it in when ready.
+func (s *AppState) onNewGame() {
+	if s.generating {
 		return
 	}
-	r, c := s.selected.row, s.selected.col
-	if v != s.solution[r][c] {
-		s.errorsCount++
-		s.errorsLabel.SetText("Errors: " + strconv.Itoa(s.errorsCount) + "/5")
-		s.setCell(s.selected, v, false) // keep wrong entry; delete with 0/backspace
-		s.updatePalette()
-		// flashWrong sets the cell red and schedules refreshHighlights after the delay.
-		// Do NOT call refreshHighlights here — it would overwrite the flash immediately.
-		s.flashWrong(s.selected)
-		if s.errorsCount >= 5 {
-			s.gameOver = true
-			s.stopTimer()
-			dialog.ShowInformation("Game Over",
-				"You made 5 mistakes — game over!\nPress New to start again.", s.win)
+	s.generating = true
+	s.btnNew.Disable()
+	diff := s.diff.Selected
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[panic] new game: %v", r)
+				fyne.Do(func() {
+					s.generating = false
+					s.btnNew.Enable()
+					// The previous puzzle is still on screen, so say so.
+					dialog.ShowError(errors.New("Could not create a new puzzle. The current game is still active; please try again."), s.win)
+				})
+			}
+		}()
+		g := sudoku.NewGame(diff)
+		fyne.Do(func() {
+			s.generating = false
+			s.btnNew.Enable()
+			s.startGame(g)
+		})
+	}()
+}
+
+// startClock runs a one-second ticker for the life of the app. The model
+// decides whether a tick counts (not paused, solved or lost), and all model
+// access happens on the UI thread via fyne.Do.
+func (s *AppState) startClock() {
+	s.ticker = time.NewTicker(time.Second)
+	go func(t *time.Ticker) {
+		for range t.C {
+			fyne.Do(func() {
+				if s.game != nil && s.game.Tick() {
+					s.timerLabel.SetText(sudoku.FormatClock(s.game.Seconds()))
+				}
+			})
 		}
+	}(s.ticker)
+}
+
+// applyNumber is called by the number palette or keyboard.
+func (s *AppState) applyNumber(v int) {
+	if s.game == nil || s.selected == nil {
 		return
 	}
-	s.setCell(s.selected, v, false)
-	s.updatePalette()
-	s.refreshHighlights()
-	s.checkComplete()
+	cl := s.selected
+	switch s.game.Place(cl.row, cl.col, v) {
+	case sudoku.EntryIgnored:
+		return
+	case sudoku.EntryWrong:
+		s.renderBoard()
+		// flashWrong sets the cell red and schedules refreshHighlights after the delay.
+		s.flashWrong(cl)
+		if s.game.Over() {
+			dialog.ShowInformation("Game Over",
+				"You made "+strconv.Itoa(sudoku.MaxErrors)+" mistakes — game over!\nPress New to start again.", s.win)
+		}
+	case sudoku.EntryCorrect:
+		s.renderBoard()
+		if s.game.Solved() {
+			s.onSolved()
+		}
+	}
+}
+
+func (s *AppState) clearSelected() {
+	if s.game == nil || s.selected == nil {
+		return
+	}
+	if s.game.Clear(s.selected.row, s.selected.col) {
+		s.renderBoard()
+	}
+}
+
+func (s *AppState) toggleNote(v int) {
+	if s.game == nil || s.selected == nil {
+		return
+	}
+	if s.game.ToggleNote(s.selected.row, s.selected.col, v) {
+		s.renderBoard()
+	}
+}
+
+func (s *AppState) onSolved() {
+	secs, errs, ok := s.game.ClaimResult()
+	if !ok {
+		return
+	}
+	store.Add(s.lb, s.game.Difficulty(), store.Score{Seconds: secs, Errors: errs, FinishedAt: time.Now()})
+	msg := "Time: " + sudoku.FormatClock(secs) + "\nErrors: " + strconv.Itoa(errs)
+	if err := store.Save(s.lb); err != nil {
+		log.Printf("%v", err)
+		msg += "\n\nWarning: this score could not be saved to disk and will be lost when the app closes."
+	}
+	// Show the board the score went to, which may differ from the dropdown.
+	s.updateLBView(s.game.Difficulty())
+	dialog.ShowInformation("Solved!", msg, s.win)
 }
 
 func (s *AppState) onPause() {
-	if s.pausedLayer.Visible() {
-		s.pausedLayer.Hide()
-		s.btnPause.SetText("Pause")
-		s.startTimer()
-	} else {
+	if s.game == nil {
+		return
+	}
+	paused := s.game.TogglePause()
+	if paused {
 		s.pausedLayer.Show()
 		s.btnPause.SetText("Resume")
-		s.stopTimer()
+	} else {
+		s.pausedLayer.Hide()
+		s.btnPause.SetText("Pause")
 	}
 }
 
@@ -556,78 +579,135 @@ func (s *AppState) onNotesToggle() {
 }
 
 func (s *AppState) onHint() {
-	if s.hintsLeft <= 0 {
+	if s.game == nil {
+		return
+	}
+	h, err := s.game.Hint()
+	switch {
+	case errors.Is(err, sudoku.ErrNoHints):
 		dialog.ShowInformation("Hint", "No hints left.", s.win)
 		return
-	}
-	// Build current grid
-	var g Grid
-	for r := 0; r < size; r++ {
-		for c := 0; c < size; c++ {
-			g[r][c] = s.cells[r][c].value
-		}
-	}
-	if rr, cc, vv, reason, ok := FindHint(g); ok {
-		s.selected = s.cells[rr][cc]
-		s.refreshHighlights()
-		s.hintsLeft--
-		s.btnHint.SetText("Hint (" + strconv.Itoa(s.hintsLeft) + ")")
-		dialog.ShowInformation("Hint", reason+"\nSuggested value: "+strconv.Itoa(vv), s.win)
+	case errors.Is(err, sudoku.ErrBoardComplete):
+		dialog.ShowInformation("Hint", "Board already complete.", s.win)
+		return
+	case errors.Is(err, sudoku.ErrInactive):
+		dialog.ShowInformation("Hint", "Hints are unavailable while the game is paused or finished.", s.win)
+		return
+	case err != nil:
+		dialog.ShowError(err, s.win)
 		return
 	}
-	// fallback: reveal one correct cell randomly
-	type coord struct{ r, c int }
-	var empties []coord
-	for r := 0; r < size; r++ {
-		for c := 0; c < size; c++ {
-			if s.cells[r][c].value == 0 {
-				empties = append(empties, coord{r, c})
-			}
-		}
-	}
-	if len(empties) > 0 {
-		idx := rand.Intn(len(empties))
-		r, c := empties[idx].r, empties[idx].c
-		s.selected = s.cells[r][c]
-		s.refreshHighlights()
-		answer := s.solution[r][c]
-		s.hintsLeft--
-		s.btnHint.SetText("Hint (" + strconv.Itoa(s.hintsLeft) + ")")
-		dialog.ShowInformation("Hint",
-			"Consider row "+strconv.Itoa(r+1)+", col "+strconv.Itoa(c+1)+
-				".\nThe correct number here is "+strconv.Itoa(answer)+".", s.win)
+	s.selected = s.cells[h.Row][h.Col]
+	s.renderBoard()
+	if h.Logical {
+		dialog.ShowInformation("Hint", h.Reason+"\nSuggested value: "+strconv.Itoa(h.Value), s.win)
 		return
 	}
-	dialog.ShowInformation("Hint", "Board already complete.", s.win)
+	dialog.ShowInformation("Hint",
+		"Consider row "+strconv.Itoa(h.Row+1)+", col "+strconv.Itoa(h.Col+1)+
+			".\nThe correct number here is "+strconv.Itoa(h.Value)+".", s.win)
+}
+
+// onKey handles keyboard input.
+func (s *AppState) onKey(ev *fyne.KeyEvent) {
+	switch ev.Name {
+	case fyne.KeyH:
+		s.onHint()
+		return
+	case fyne.KeyN:
+		s.onNotesToggle()
+		return
+	case fyne.KeyP:
+		s.onPause()
+		return
+	case fyne.KeyDelete, fyne.KeyBackspace, fyne.Key0:
+		s.clearSelected()
+		return
+	}
+	k := string(ev.Name)
+	if len(k) != 1 {
+		return
+	}
+	v, err := strconv.Atoi(k)
+	if err != nil || v < 1 || v > 9 {
+		return
+	}
+	if s.notesOn {
+		s.toggleNote(v)
+	} else {
+		s.applyNumber(v)
+	}
 }
 
 /* ===========================
    Render/utility
    =========================== */
 
-func (s *AppState) setCell(cl *UICell, v int, given bool) {
-	cl.value = v
-	cl.fixed = given
-	if v == 0 {
-		cl.txt.Text = ""
-	} else {
-		cl.txt.Text = strconv.Itoa(v)
+// setText updates a canvas.Text and only refreshes it if something changed.
+func setText(t *canvas.Text, text string, col color.Color, style fyne.TextStyle) {
+	if t.Text == text && t.Color == col && t.TextStyle == style {
+		return
 	}
-	if given {
-		cl.txt.Color = s.givenColor
-		cl.txt.TextStyle = fyne.TextStyle{Bold: true}
-	} else {
-		cl.txt.Color = s.userColor
-		cl.txt.TextStyle = fyne.TextStyle{Bold: false}
+	t.Text, t.Color, t.TextStyle = text, col, style
+	t.Refresh()
+}
+
+// renderBoard copies the model onto the canvas objects.
+func (s *AppState) renderBoard() {
+	if s.game == nil {
+		return
 	}
-	cl.txt.Refresh()
+	g := s.game
+	for r := 0; r < size; r++ {
+		for c := 0; c < size; c++ {
+			cl := s.cells[r][c]
+			v := g.Value(r, c)
+			text := ""
+			if v != 0 {
+				text = strconv.Itoa(v)
+			}
+			switch {
+			case g.IsGiven(r, c):
+				setText(cl.txt, text, s.givenColor, fyne.TextStyle{Bold: true})
+			case g.IsWrong(r, c):
+				setText(cl.txt, text, s.wrongColor, fyne.TextStyle{})
+			default:
+				setText(cl.txt, text, s.userColor, fyne.TextStyle{})
+			}
+			for i := 1; i <= 9; i++ {
+				if cl.nT[i] == nil {
+					continue
+				}
+				note := ""
+				if v == 0 && g.HasNote(r, c, i) {
+					note = strconv.Itoa(i)
+				}
+				setText(cl.nT[i], note, s.noteColor, fyne.TextStyle{Monospace: true})
+			}
+		}
+	}
+	s.refreshHighlights()
+	s.updatePalette()
+	s.updateStatus()
+}
+
+func (s *AppState) updateStatus() {
+	s.errorsLabel.SetText("Errors: " + strconv.Itoa(s.game.Errors()) + "/" + strconv.Itoa(sudoku.MaxErrors))
+	s.btnHint.SetText("Hint (" + strconv.Itoa(s.game.HintsLeft()) + ")")
+	s.timerLabel.SetText(sudoku.FormatClock(s.game.Seconds()))
 }
 
 func (s *AppState) refreshHighlights() {
+	if s.game == nil {
+		return
+	}
+	g := s.game
+	wrong := func(cl *UICell) bool { return g.IsWrong(cl.row, cl.col) }
+
 	for _, row := range s.cells {
 		for _, cl := range row {
 			// Base: white; persistent red tint for incorrect entries.
-			if cl.value != 0 && !cl.fixed && cl.value != s.solution[cl.row][cl.col] {
+			if wrong(cl) {
 				cl.bg.FillColor = s.wrongCellBg
 			} else {
 				cl.bg.FillColor = s.bgWhite
@@ -637,37 +717,33 @@ func (s *AppState) refreshHighlights() {
 		}
 	}
 	if s.selected != nil {
+		sel := s.selected
+		selValue := g.Value(sel.row, sel.col)
 		for i := 0; i < size; i++ {
-			rc := s.cells[s.selected.row][i]
-			if rc.value == 0 || rc.fixed || rc.value == s.solution[rc.row][rc.col] {
+			if rc := s.cells[sel.row][i]; !wrong(rc) {
 				rc.bg.FillColor = s.hlRowCol
 			}
-			cc := s.cells[i][s.selected.col]
-			if cc.value == 0 || cc.fixed || cc.value == s.solution[cc.row][cc.col] {
+			if cc := s.cells[i][sel.col]; !wrong(cc) {
 				cc.bg.FillColor = s.hlRowCol
 			}
 		}
 		for _, row := range s.cells {
 			for _, cl := range row {
-				isWrong := cl.value != 0 && !cl.fixed && cl.value != s.solution[cl.row][cl.col]
-				if cl.value != 0 && s.selected.value != 0 && cl.value == s.selected.value && !isWrong {
+				if v := g.Value(cl.row, cl.col); v != 0 && selValue != 0 && v == selValue && !wrong(cl) {
 					cl.bg.FillColor = s.hlSame
 				}
 			}
 		}
 		// If the selected cell itself contains a wrong value, keep it red rather
 		// than overriding it with the blue selection color.
-		selIsWrong := s.selected.value != 0 && !s.selected.fixed &&
-			s.selected.value != s.solution[s.selected.row][s.selected.col]
-		if selIsWrong {
-			s.selected.bg.FillColor = s.wrongCellBg
-			s.selected.bg.StrokeColor = color.NRGBA{200, 50, 50, 255}
-			s.selected.bg.StrokeWidth = 3
+		if wrong(sel) {
+			sel.bg.FillColor = s.wrongCellBg
+			sel.bg.StrokeColor = color.NRGBA{200, 50, 50, 255}
 		} else {
-			s.selected.bg.FillColor = s.hlSelected
-			s.selected.bg.StrokeColor = color.NRGBA{0, 114, 206, 255}
-			s.selected.bg.StrokeWidth = 3
+			sel.bg.FillColor = s.hlSelected
+			sel.bg.StrokeColor = color.NRGBA{0, 114, 206, 255}
 		}
+		sel.bg.StrokeWidth = 3
 	}
 	canvas.Refresh(s.grid)
 }
@@ -677,108 +753,58 @@ func (s *AppState) flashWrong(cl *UICell) {
 	cl.bg.StrokeColor = color.NRGBA{200, 50, 50, 255}
 	cl.bg.StrokeWidth = 3
 	canvas.Refresh(s.grid)
-	time.AfterFunc(600*time.Millisecond, func() { s.refreshHighlights() })
+	// Only one flash timer is pending at a time, so rapid mistakes don't stack.
+	if s.flashTimer != nil {
+		s.flashTimer.Stop()
+	}
+	// Only refresh if this is still the same game; a new game may have started.
+	g := s.game
+	s.flashTimer = time.AfterFunc(600*time.Millisecond, func() {
+		fyne.Do(func() {
+			if s.game == g {
+				s.refreshHighlights()
+			}
+		})
+	})
 }
 
 func (s *AppState) updatePalette() {
-	// remaining per digit
-	counts := make([]int, 10)
 	for v := 1; v <= 9; v++ {
-		counts[v] = 9
-	}
-	for r := 0; r < size; r++ {
-		for c := 0; c < size; c++ {
-			v := s.cells[r][c].value
-			if v >= 1 && v <= 9 {
-				counts[v]--
-			}
-		}
-	}
-	for v := 1; v <= 9; v++ {
-		if s.paletteBtns[v] == nil {
+		btn := s.paletteBtns[v]
+		if btn == nil {
 			continue
 		}
-		btn := s.paletteBtns[v]
-		btn.SetText(strconv.Itoa(v) + " (" + strconv.Itoa(counts[v]) + ")")
-		btn.Enable()
-		if counts[v] <= 0 {
+		left := 0
+		if s.game != nil {
+			left = s.game.Remaining(v)
+		} else {
+			left = size
+		}
+		btn.SetText(strconv.Itoa(v) + " (" + strconv.Itoa(left) + ")")
+		if left <= 0 {
 			btn.Disable()
+		} else {
+			btn.Enable()
 		}
 	}
 }
 
-
-func (s *AppState) checkComplete() {
-	for r := 0; r < size; r++ {
-		for c := 0; c < size; c++ {
-			if s.cells[r][c].value != s.solution[r][c] {
-				return
-			}
-		}
-	}
-	// solved
-	s.stopTimer()
-	addScore(s.lb, s.diff.Selected, Score{Seconds: s.seconds, Errors: s.errorsCount, FinishedAt: time.Now()})
-	saveLB(s.lb)
-	s.updateLBView()
-	dialog.ShowInformation("Solved!", "Time: "+s.timerLabel.Text+"\nErrors: "+strconv.Itoa(s.errorsCount), s.win)
-}
-
-func (s *AppState) updateLBView() {
-	arr := s.lb[s.diff.Selected]
+// updateLBView shows the scores for one difficulty.
+func (s *AppState) updateLBView(diff string) {
+	arr := s.lb[diff]
 	if len(arr) == 0 {
-		s.lbView.SetText("Leaderboard (" + s.diff.Selected + "): —")
+		s.lbView.SetText("Leaderboard (" + diff + "): —")
 		return
 	}
-	out := "Leaderboard (" + s.diff.Selected + "):\n"
+	out := "Leaderboard (" + diff + "):\n"
 	for i, v := range arr {
-		min := v.Seconds / 60
-		sec := v.Seconds % 60
-		out += strconv.Itoa(i+1) + ". " + strconv.Itoa(min) + "m " + strconv.Itoa(sec) + "s"
+		out += strconv.Itoa(i+1) + ". " + strconv.Itoa(v.Seconds/60) + "m " + strconv.Itoa(v.Seconds%60) + "s"
 		if v.Errors > 0 {
 			out += " (" + strconv.Itoa(v.Errors) + " errs)"
 		}
 		out += "\n"
 	}
 	s.lbView.SetText(out)
-}
-
-/* ===========================
-   Timer
-   =========================== */
-
-func (s *AppState) startTimer() {
-	s.stopTimer()
-	s.ticker = time.NewTicker(time.Second)
-	s.tickerQuit = make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-s.ticker.C:
-				s.seconds++
-				min := s.seconds / 60
-				sec := s.seconds % 60
-				s.timerLabel.SetText(
-					strconv.Itoa(min/10) + strconv.Itoa(min%10) + ":" +
-						strconv.Itoa(sec/10) + strconv.Itoa(sec%10))
-			case <-s.tickerQuit:
-				return
-			}
-		}
-	}()
-}
-
-func (s *AppState) stopTimer() {
-	if s.ticker != nil {
-		s.ticker.Stop()
-	}
-	if s.tickerQuit != nil {
-		select {
-		case <-s.tickerQuit:
-		default:
-			close(s.tickerQuit)
-		}
-	}
 }
 
 /* ===========================
@@ -795,51 +821,7 @@ func BuildAndRun() {
 	content := state.Build()
 	w.SetContent(content)
 
-	// keyboard input
-	w.Canvas().SetOnTypedKey(func(ev *fyne.KeyEvent) {
-		switch ev.Name {
-		case fyne.KeyH:
-			state.onHint()
-			return
-		case fyne.KeyN:
-			state.onNotesToggle()
-			return
-		case fyne.KeyP:
-			state.onPause()
-			return
-		}
-		// number entry
-		if state.selected != nil && !state.selected.fixed {
-			switch ev.Name {
-			case fyne.KeyDelete, fyne.KeyBackspace, fyne.Key0:
-				state.setCell(state.selected, 0, false)
-				state.updatePalette()
-				state.refreshHighlights()
-				return
-			default:
-				k := string(ev.Name)
-				if len(k) == 1 {
-					if v, err := strconv.Atoi(k); err == nil && v >= 1 && v <= 9 {
-						if state.notesOn {
-							// toggle note text
-							t := state.selected.nT[v]
-							if t != nil {
-								if t.Text == "" {
-									t.Text = strconv.Itoa(v)
-								} else {
-									t.Text = ""
-								}
-								t.Refresh()
-								canvas.Refresh(state.grid)
-							}
-						} else {
-							state.applyNumber(v)
-						}
-					}
-				}
-			}
-		}
-	})
+	w.Canvas().SetOnTypedKey(state.onKey)
 
 	// Start() calls setTheme("Medium") internally — no need to call it twice.
 	state.Start()
