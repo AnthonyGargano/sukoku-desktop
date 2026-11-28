@@ -103,7 +103,9 @@ func SolveCountMasked(g *Grid, limit int) int {
 }
 
 // GenerateSolvedFast builds a solved grid using masks with row-major order and local shuffles.
-func GenerateSolvedFast() Grid {
+func GenerateSolvedFast() Grid { return generateSolvedFast(newRNG()) }
+
+func generateSolvedFast(rng *rand.Rand) Grid {
 	for tries := 0; tries < 50; tries++ {
 		var g Grid
 		rows := [9]uint16{}
@@ -137,7 +139,7 @@ func GenerateSolvedFast() Grid {
 			if n == 0 {
 				return false
 			}
-			rand.Shuffle(n, func(i, j int) { choices[i], choices[j] = choices[j], choices[i] })
+			rng.Shuffle(n, func(i, j int) { choices[i], choices[j] = choices[j], choices[i] })
 			for i := 0; i < n; i++ {
 				v := choices[i]
 				bit := uint16(1 << v)
@@ -160,7 +162,7 @@ func GenerateSolvedFast() Grid {
 			return g
 		}
 	}
-	return GenerateSolved()
+	return generateSolved(rng)
 }
 
 // MakeUniquePuzzleFast returns a uniquely-solvable puzzle with at most
@@ -169,8 +171,12 @@ func GenerateSolvedFast() Grid {
 // milliseconds; in measurements, 25 clues was reached on the first attempt in
 // nearly every run.
 func MakeUniquePuzzleFast(targetClues int) (Grid, Grid) {
+	return makeUniquePuzzle(newRNG(), targetClues)
+}
+
+func makeUniquePuzzle(rng *rand.Rand, targetClues int) (Grid, Grid) {
 	for {
-		p, solved := carveUniquePuzzle(targetClues)
+		p, solved := carveUniquePuzzle(rng, targetClues)
 		if countClues(&p) <= targetClues {
 			return p, solved
 		}
@@ -200,9 +206,19 @@ func fitsDifficulty(difficulty string, t Technique) bool {
 // whose grade fits the difficulty. If no attempt fits within
 // maxGradeAttempts, the last attempt is returned anyway.
 func MakePuzzle(difficulty string) (Grid, Grid) {
+	return makePuzzle(newRNG(), difficulty)
+}
+
+// MakePuzzleSeeded is MakePuzzle with a fixed seed: the same seed and
+// difficulty always give the same puzzle. Daily puzzles rely on this.
+func MakePuzzleSeeded(difficulty string, seed int64) (Grid, Grid) {
+	return makePuzzle(rand.New(rand.NewSource(seed)), difficulty)
+}
+
+func makePuzzle(rng *rand.Rand, difficulty string) (Grid, Grid) {
 	var p, s Grid
 	for i := 0; i < maxGradeAttempts; i++ {
-		p, s = MakeUniquePuzzleFast(CluesFor(difficulty))
+		p, s = makeUniquePuzzle(rng, CluesFor(difficulty))
 		if fitsDifficulty(difficulty, Grade(p)) {
 			return p, s
 		}
@@ -212,14 +228,14 @@ func MakePuzzle(difficulty string) (Grid, Grid) {
 
 // carveUniquePuzzle removes symmetric pairs first, then single cells, keeping
 // only removals that preserve a unique solution.
-func carveUniquePuzzle(targetClues int) (Grid, Grid) {
-	solved := GenerateSolvedFast()
+func carveUniquePuzzle(rng *rand.Rand, targetClues int) (Grid, Grid) {
+	solved := generateSolvedFast(rng)
 	p := solved.Clone()
 	goalRemove := 81 - targetClues
 	removed := 0
 
 	// idx and 80-idx are 180° rotations of each other; 40 is the centre cell.
-	for _, idx := range rand.Perm(41) {
+	for _, idx := range rng.Perm(41) {
 		if removed >= goalRemove {
 			break
 		}
@@ -243,7 +259,7 @@ func carveUniquePuzzle(targetClues int) (Grid, Grid) {
 		}
 	}
 
-	for _, idx := range rand.Perm(81) {
+	for _, idx := range rng.Perm(81) {
 		if removed >= goalRemove {
 			break
 		}

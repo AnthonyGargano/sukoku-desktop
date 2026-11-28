@@ -99,8 +99,15 @@ type AppState struct {
 	notesOn     bool
 	shiftHeld   bool // Shift+digit enters a note
 	generating  bool
-	saveWarned  bool        // the user has been told saving failed
-	flashTimer  *time.Timer // pending end-of-flash refresh; replaced on each wrong entry
+	btnDaily    *widget.Button
+	btnStats    *widget.Button
+	btnNumFirst *widget.Button
+	numberFirst bool         // palette arms a digit; tapping a cell places it
+	armed       int          // digit armed in number-first mode, 0 if none
+	abandoning  *sudoku.Game // today's daily being replaced; its loss counts once the new game is ready
+	dailyEnded  string       // today's date once its daily has ended this session; blocks a replay even if stats were not saved
+	saveWarned  bool         // the user has been told saving failed
+	flashTimer  *time.Timer  // pending end-of-flash refresh; replaced on each wrong entry
 
 	// difficulty, checking mode & palette
 	diff        *widget.Select
@@ -111,6 +118,7 @@ type AppState struct {
 	// leaderboard
 	lbView LabelLike
 	lb     store.Leaderboard
+	stats  store.Stats
 
 	// theme
 	themeSelect *widget.Select
@@ -176,6 +184,7 @@ func NewAppState(a fyne.App, w fyne.Window) *AppState {
 // Build creates the whole UI tree and returns it.
 func (s *AppState) Build() fyne.CanvasObject {
 	s.lb = store.Load()
+	s.stats = store.LoadStats()
 
 	s.buildBoard()
 	top := s.makeTopBar()
@@ -184,6 +193,7 @@ func (s *AppState) Build() fyne.CanvasObject {
 	// Dark theme handles the bar background; just pad the containers.
 	topBar := container.NewPadded(top)
 	paletteBar := container.NewPadded(palette)
+	modeBar := container.NewPadded(s.makeModeBar())
 
 	centered := container.NewStack(container.NewCenter(s.boardView), s.pausedLayer)
 	boardPad := container.NewPadded(container.NewVBox(layout.NewSpacer(), container.NewCenter(centered), layout.NewSpacer()))
@@ -191,7 +201,7 @@ func (s *AppState) Build() fyne.CanvasObject {
 	side := container.NewVBox(s.lbView.(fyne.CanvasObject))
 
 	return container.NewBorder(
-		container.NewVBox(topBar, paletteBar),
+		container.NewVBox(topBar, paletteBar, modeBar),
 		side, nil, nil,
 		container.NewPadded(boardPad),
 	)
@@ -275,7 +285,7 @@ func (s *AppState) makePaletteRow() *fyne.Container {
 	s.paletteBox = container.NewHBox()
 	for v := 1; v <= 9; v++ {
 		num := v
-		btn := widget.NewButton(strconv.Itoa(v), func() { s.onDigit(num) })
+		btn := widget.NewButton(strconv.Itoa(v), func() { s.onPalette(num) })
 		btn.Importance = widget.MediumImportance
 		s.paletteBtns[v] = btn
 		s.paletteBox.Add(btn)
@@ -324,6 +334,9 @@ func (s *AppState) buildBoard() {
 					return
 				}
 				s.selected = sel
+				if s.numberFirst && s.armed != 0 {
+					s.onDigit(s.armed)
+				}
 				s.renderBoard()
 			})
 			tc.Resize(fyne.NewSize(wc, hc))
@@ -458,7 +471,9 @@ func (s *AppState) Start() {
 		}
 	}
 	if g != nil {
-		s.diff.SetSelected(g.Difficulty())
+		if g.Difficulty() != sudoku.Daily { // daily games have no entry in the dropdown
+			s.diff.SetSelected(g.Difficulty())
+		}
 		s.checkSelect.SetSelected(modeLabel(g.Mode()))
 		s.startGame(g) // games in play come back paused; lost ones ask in onStarted
 	} else {
@@ -470,6 +485,12 @@ func (s *AppState) Start() {
 // onStarted runs once the window is up, so dialogs can be shown reliably.
 func (s *AppState) onStarted() {
 	if s.game != nil && s.game.Over() {
+		// A lost daily is recorded again here: if its loss never reached the
+		// stats file, this stops a replay. A daily already counted is refused
+		// by recordResult, so nothing is counted twice.
+		if s.game.DailyDate() != "" {
+			s.recordResult(s.game, false, 0)
+		}
 		s.showGameOver()
 	}
 }
@@ -482,6 +503,9 @@ func (s *AppState) startGame(g *sudoku.Game) {
 	s.game = g
 	s.selected = nil
 	title := "Sudoku — " + g.Difficulty()
+	if day := g.DailyDate(); day != "" {
+		title += " " + day
+	}
 	if g.Mode() == sudoku.CheckConflicts {
 		title += " (conflicts only)"
 	}
@@ -492,8 +516,16 @@ func (s *AppState) startGame(g *sudoku.Game) {
 	s.saveGame()
 }
 
-// onNewGame asks before throwing away a game in progress.
+// onNewGame starts a new game at the chosen difficulty.
 func (s *AppState) onNewGame() {
+	s.guardAbandon(s.generateGame)
+}
+
+// guardAbandon runs next once the current game may be abandoned. A game in
+// progress is paused while the player decides, and resumed if they cancel.
+// Abandoning today's daily after making progress counts as a loss, so a
+// daily cannot be restarted until it is solved.
+func (s *AppState) guardAbandon(next func()) {
 	if s.generating {
 		return
 	}
@@ -504,11 +536,17 @@ func (s *AppState) onNewGame() {
 		if pausedHere {
 			s.onPause()
 		}
-		dialog.ShowConfirm("New game",
-			"Abandon the current game and start a new "+s.diff.Selected+" game?",
+		msg := "Abandon the current game and start a new one?"
+		if g.DailyDate() == todayDate() {
+			msg = "Abandon today's daily puzzle? Abandoning it counts as a loss, and you can't play it again today."
+		}
+		dialog.ShowConfirm("New game", msg,
 			func(ok bool) {
 				if ok {
-					s.generateGame()
+					if g.DailyDate() == todayDate() {
+						s.abandoning = g // recorded as a loss when the new game is ready
+					}
+					next()
 					return
 				}
 				if pausedHere && s.game == g && g.Paused() {
@@ -517,37 +555,156 @@ func (s *AppState) onNewGame() {
 			}, s.win)
 		return
 	}
-	s.generateGame()
+	next()
 }
 
-// generateGame builds a puzzle off the UI thread (Hard can take a while) and
-// swaps it in when ready.
+// generateGame builds a puzzle at the chosen difficulty and mode.
 func (s *AppState) generateGame() {
+	diff, mode := s.diff.Selected, s.selectedMode()
+	s.generate(func() (*sudoku.Game, error) { return sudoku.NewGame(diff, mode), nil })
+}
+
+// onDaily starts today's puzzle. It is the same for everyone, and each day
+// can be finished once.
+func (s *AppState) onDaily() {
+	today := todayDate()
+	if g := s.game; g != nil && g.DailyDate() == today {
+		if !g.Finished() {
+			return // today's puzzle is already on screen
+		}
+		// A finished daily still on screen, such as a lost game restored at
+		// startup, has used up today's puzzle even if the stats were not saved.
+		dialog.ShowInformation("Daily puzzle", "You've already played today's puzzle. The next one is tomorrow.", s.win)
+		return
+	}
+	if s.stats.DailyDone == today || s.dailyEnded == today {
+		dialog.ShowInformation("Daily puzzle", "You've already finished today's puzzle. The next one is tomorrow.", s.win)
+		return
+	}
+	mode := s.selectedMode()
+	s.guardAbandon(func() {
+		s.generate(func() (*sudoku.Game, error) { return sudoku.NewDailyGame(today, mode) })
+	})
+}
+
+// generate builds a game off the UI thread (Hard can take a while) and swaps
+// it in when ready.
+func (s *AppState) generate(build func() (*sudoku.Game, error)) {
 	if s.generating {
 		return
 	}
 	s.generating = true
 	s.btnNew.Disable()
-	diff, mode := s.diff.Selected, s.selectedMode()
+	s.btnDaily.Disable()
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[panic] new game: %v", r)
 				fyne.Do(func() {
 					s.generating = false
+					s.abandoning = nil
 					s.btnNew.Enable()
+					s.btnDaily.Enable()
 					// The previous puzzle is still on screen, so say so.
 					dialog.ShowError(errors.New("Could not create a new puzzle. The current game is still active; please try again."), s.win)
 				})
 			}
 		}()
-		g := sudoku.NewGame(diff, mode)
+		g, err := build()
 		fyne.Do(func() {
 			s.generating = false
 			s.btnNew.Enable()
+			s.btnDaily.Enable()
+			abandoned := s.abandoning
+			s.abandoning = nil
+			if err != nil {
+				dialog.ShowError(err, s.win)
+				return
+			}
+			// An abandoned daily counts as a loss only once it is really
+			// replaced, so a failed generation leaves it playable and uncounted.
+			if abandoned != nil {
+				s.recordResult(abandoned, false, 0)
+			}
 			s.startGame(g)
 		})
 	}()
+}
+
+// errNotCounted means a result is outside the rules for counting: an unranked
+// game, or a daily that is not for today or was already counted.
+var errNotCounted = errors.New("result not counted")
+
+// recordResult counts a finished ranked game in the stats. A daily counts only
+// when finished on its own day, and once per day. The stats change only if
+// they were saved, so memory and disk agree. It returns nil if the result
+// counted, errNotCounted if the rules refuse it, or the save error. Callers
+// decide what the leaderboard does with the answer.
+func (s *AppState) recordResult(g *sudoku.Game, won bool, seconds int) error {
+	if g.Unranked() {
+		return errNotCounted
+	}
+	next := s.stats.Clone()
+	if day := g.DailyDate(); day != "" {
+		if day != todayDate() {
+			return errNotCounted
+		}
+		s.dailyEnded = day // set even if the save fails, so this session cannot replay it
+		if !next.RecordDaily(day, won) {
+			return errNotCounted
+		}
+	}
+	next.RecordGame(g.Difficulty(), won, seconds)
+	if err := store.SaveStats(next); err != nil {
+		log.Printf("%v", err)
+		return err
+	}
+	s.stats = next
+	return nil
+}
+
+// todayDate is the local calendar day in the saved-date format.
+func todayDate() string { return time.Now().Format("2006-01-02") }
+
+func (s *AppState) onStats() {
+	dialog.ShowInformation("Stats", s.stats.Summary(), s.win)
+}
+
+// onNumberFirst toggles number-first mode: pick a digit on the palette, then
+// tap the cells it should go in.
+func (s *AppState) onNumberFirst() {
+	s.numberFirst = !s.numberFirst
+	s.armed = 0
+	if s.numberFirst {
+		s.btnNumFirst.SetText("Number first: ON")
+	} else {
+		s.btnNumFirst.SetText("Number first: OFF")
+	}
+	s.updatePalette()
+}
+
+// onPalette handles a palette click. In number-first mode it arms the digit
+// (clicking it again disarms it); otherwise it enters the digit or a note.
+func (s *AppState) onPalette(v int) {
+	if s.numberFirst {
+		if s.armed == v {
+			s.armed = 0
+		} else {
+			s.armed = v
+		}
+		s.updatePalette()
+		return
+	}
+	s.onDigit(v)
+}
+
+func (s *AppState) makeModeBar() *fyne.Container {
+	s.btnDaily = widget.NewButton("Daily puzzle", func() { s.onDaily() })
+	s.btnDaily.Importance = widget.HighImportance
+	s.btnStats = widget.NewButton("Stats", func() { s.onStats() })
+	s.btnNumFirst = widget.NewButton("Number first: OFF", func() { s.onNumberFirst() })
+	s.btnNumFirst.Importance = widget.MediumImportance
+	return container.NewHBox(s.btnDaily, s.btnStats, widget.NewSeparator(), s.btnNumFirst, layout.NewSpacer())
 }
 
 // startClock refreshes the clock label for the life of the app. The model
@@ -617,6 +774,7 @@ func (s *AppState) applyNumber(v int) {
 		s.flashWrong(cl)
 		s.saveGame()
 		if s.game.Over() {
+			s.recordResult(s.game, false, 0)
 			s.showGameOver()
 		}
 	case sudoku.EntryCorrect, sudoku.EntryPlaced:
@@ -689,11 +847,20 @@ func (s *AppState) onSolved() {
 	if !ok {
 		return
 	}
-	store.Add(s.lb, g.Difficulty(), store.Score{Seconds: res.Seconds, Errors: res.Errors, Hints: res.Hints, FinishedAt: time.Now()})
 	msg := "Time: " + sudoku.FormatClock(res.Seconds) + "\nErrors: " + strconv.Itoa(res.Errors) + "\nHints: " + strconv.Itoa(res.Hints)
-	if err := store.Save(s.lb); err != nil {
-		log.Printf("%v", err)
-		msg += "\n\nWarning: this score could not be saved to disk and will be lost when the app closes."
+	// The claim above is spent even if the result cannot be saved: a solved
+	// board cannot be solved again, so the warning below is the only recourse.
+	switch err := s.recordResult(g, true, res.Seconds); {
+	case err == nil:
+		store.Add(s.lb, g.Difficulty(), store.Score{Seconds: res.Seconds, Errors: res.Errors, Hints: res.Hints, FinishedAt: time.Now()})
+		if err := store.Save(s.lb); err != nil {
+			log.Printf("%v", err)
+			msg += "\n\nWarning: this score could not be saved to disk and will be lost when the app closes."
+		}
+	case errors.Is(err, errNotCounted):
+		msg += "\n\nThis daily isn't counted: each daily counts once, on the day it is for."
+	default:
+		msg += "\n\nWarning: this result could not be saved to disk, so it is not on the stats or the leaderboard."
 	}
 	// Show the board the score went to, which may differ from the dropdown.
 	s.updateLBView(g.Difficulty())
@@ -1047,6 +1214,12 @@ func (s *AppState) updatePalette() {
 		}
 		btn.SetText(strconv.Itoa(v) + " (" + strconv.Itoa(left) + ")")
 		setEnabled(btn, left > 0)
+		if s.numberFirst && s.armed == v {
+			btn.Importance = widget.HighImportance
+		} else {
+			btn.Importance = widget.MediumImportance
+		}
+		btn.Refresh()
 	}
 }
 

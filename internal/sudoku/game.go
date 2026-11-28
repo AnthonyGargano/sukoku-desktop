@@ -3,6 +3,7 @@ package sudoku
 import (
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math/bits"
 	"math/rand"
 	"time"
@@ -17,12 +18,31 @@ const (
 	maxHistory = 1000
 )
 
-// Difficulty names as shown in the UI and used as leaderboard keys.
+// Difficulty names as shown in the UI and used as leaderboard keys. Daily is
+// the shared puzzle for each calendar day; it is graded like Medium.
 const (
 	Easy   = "Easy"
 	Medium = "Medium"
 	Hard   = "Hard"
+	Daily  = "Daily"
 )
+
+// dateLayout is the calendar-day format used for daily puzzles.
+const dateLayout = "2006-01-02"
+
+// ValidDate reports whether s is a calendar day in YYYY-MM-DD form.
+func ValidDate(s string) bool {
+	_, err := time.Parse(dateLayout, s)
+	return err == nil
+}
+
+// DailySeed maps a calendar day to the seed of that day's puzzle. FNV-1a is
+// fixed by its definition, so every machine gets the same puzzle for a day.
+func DailySeed(date string) int64 {
+	h := fnv.New64a()
+	h.Write([]byte("sudoku-daily:" + date))
+	return int64(h.Sum64() >> 1) // keep it non-negative
+}
 
 // CluesFor maps a difficulty name to the maximum number of givens. Unknown
 // names get the Medium clue count.
@@ -118,6 +138,7 @@ type snapshot struct {
 // serialise access.
 type Game struct {
 	difficulty string
+	daily      string // calendar day for a daily game, else ""
 	mode       CheckMode
 	puzzle     Grid // givens only
 	solution   Grid
@@ -153,6 +174,22 @@ func NewGame(difficulty string, mode CheckMode) *Game {
 	puzzle, solution := MakePuzzle(difficulty)
 	return NewGameFromPuzzle(difficulty, mode, puzzle, solution)
 }
+
+// NewDailyGame returns the puzzle for a calendar day (YYYY-MM-DD). Everyone
+// who plays a given day gets the same puzzle.
+func NewDailyGame(date string, mode CheckMode) (*Game, error) {
+	if !ValidDate(date) {
+		return nil, fmt.Errorf("invalid date %q", date)
+	}
+	puzzle, solution := MakePuzzleSeeded(Medium, DailySeed(date))
+	g := newGame(Daily, mode, puzzle, solution, time.Now)
+	g.daily = date
+	g.syncClock()
+	return g, nil
+}
+
+// DailyDate is the calendar day of a daily game, or "" for other games.
+func (g *Game) DailyDate() string { return g.daily }
 
 // NewGameFromPuzzle starts a game from a known puzzle and its solution. The
 // clock starts immediately.

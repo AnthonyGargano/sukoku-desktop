@@ -23,6 +23,9 @@ A native desktop Sudoku game built with [Go](https://go.dev/) and [Fyne v2](http
 - **Accurate game timer** — measures real play time; pauses when you pause, minimise or switch windows
 - **Autosave** — the game in progress is saved after every move and restored (paused) at the next launch
 - **Leaderboard** — top 5 times per difficulty saved locally, sorted by time, then hints used, then errors
+- **Daily puzzle** — one Medium puzzle per calendar day, the same for everyone; finish it once per day and build a streak
+- **Stats** — games played, win rate and best time per difficulty, plus your daily streak
+- **Number-first mode** — pick a digit on the palette, then tap the cells it belongs in
 - **Keyboard support** — digits (top row or numpad), arrow keys to move, `Shift`+digit for notes, `Ctrl+Z`/`Ctrl+Y` for undo/redo
 - **Rotating log files** — daily logs auto-compressed after 7 days, deleted after 1 year
 
@@ -74,7 +77,7 @@ Simply double-click the built executable, or run it from a terminal:
 ./sudoku       # macOS / Linux
 ```
 
-The leaderboard is saved as `sudoku_scores.json`, the game in progress as `current_game.json`, and logs are written to a `logs/` folder, all under `%APPDATA%\Sudoku` on Windows (your OS user config directory elsewhere). If that location is unavailable, the app falls back to the folder containing the executable. Scores from older versions stored next to the executable are still read.
+The leaderboard is saved as `sudoku_scores.json`, your stats as `stats.json`, the game in progress as `current_game.json`, and logs are written to a `logs/` folder, all under `%APPDATA%\Sudoku` on Windows (your OS user config directory elsewhere). If that location is unavailable, the app falls back to the folder containing the executable. Scores from older versions stored next to the executable are still read.
 
 ---
 
@@ -87,6 +90,9 @@ The leaderboard is saved as `sudoku_scores.json`, the game in progress as `curre
 5. Press **Hint** (or `H`) to get a logical hint with an explanation. If no logical step is available, the cell with the fewest candidates is revealed. You get 3 hints per puzzle, and hints used are shown on the leaderboard.
 6. Press **Pause** (or `P`) to hide the board and stop the timer. The game also pauses when the window loses focus.
 7. Complete the board correctly to stop the clock and record your score on the leaderboard.
+8. Press **Daily puzzle** to play today's puzzle. It is the same for everyone and counts once per day, on the day it is for. Finishing it, losing it, or abandoning it after making progress uses up that day's puzzle. Daily games appear on the leaderboard under Daily. Puzzles from an earlier day can still be played, but they don't count.
+9. Press **Stats** to see your results per difficulty and your daily streak.
+10. With **Number first** turned on, click a digit on the palette to arm it (click it again to disarm), then click the cells it should go in. Clicking a digit when no cell is selected arms it; the armed digit is highlighted.
 
 ### Keyboard Shortcuts
 
@@ -120,6 +126,7 @@ The leaderboard is saved as `sudoku_scores.json`, the game in progress as `curre
     │   ├── logic.go                # Human-style techniques: hints and difficulty grading
     │   └── *_test.go               # Unit, property and benchmark tests
     ├── store/store.go              # Leaderboard and saved game (atomic JSON save, bounded load)
+    ├── store/stats.go              # Player stats: per-difficulty results and daily streak
     └── applog/applog.go            # Daily log file with gzip archiving and retention
 ```
 

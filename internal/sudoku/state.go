@@ -22,6 +22,7 @@ type State struct {
 	Version    int                `json:"version"`
 	Difficulty string             `json:"difficulty"`
 	Checking   string             `json:"checking"`
+	Daily      string             `json:"daily,omitempty"`
 	Puzzle     Grid               `json:"puzzle"`
 	Solution   Grid               `json:"solution"`
 	Cells      Grid               `json:"cells"`
@@ -41,6 +42,7 @@ func (g *Game) State() State {
 		Version:    StateVersion,
 		Difficulty: g.difficulty,
 		Checking:   g.mode.String(),
+		Daily:      g.daily,
 		Puzzle:     g.puzzle,
 		Solution:   g.solution,
 		Cells:      g.cells,
@@ -64,6 +66,7 @@ func Restore(s State) (*Game, error) {
 	}
 	mode, _ := ParseCheckMode(s.Checking) // checked by validate
 	g := newGame(s.Difficulty, mode, s.Puzzle, s.Solution, time.Now)
+	g.daily = s.Daily
 	g.cells = s.Cells
 	g.notes = s.Notes
 	g.errors = s.Errors
@@ -82,6 +85,19 @@ func (s State) validate() error {
 	}
 	switch s.Difficulty {
 	case Easy, Medium, Hard:
+		if s.Daily != "" {
+			return errors.New("only daily games have a date")
+		}
+	case Daily:
+		if !ValidDate(s.Daily) {
+			return fmt.Errorf("invalid daily date %q", s.Daily)
+		}
+		// The puzzle must be the one this date produces, so an edited save
+		// cannot swap in an easier puzzle and still count as the daily.
+		puzzle, solution := MakePuzzleSeeded(Medium, DailySeed(s.Daily))
+		if s.Puzzle != puzzle || s.Solution != solution {
+			return fmt.Errorf("puzzle does not match the daily for %s", s.Daily)
+		}
 	default:
 		return fmt.Errorf("unknown difficulty %q", s.Difficulty)
 	}

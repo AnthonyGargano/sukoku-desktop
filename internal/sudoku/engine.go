@@ -3,6 +3,8 @@
 package sudoku
 
 import (
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"math/rand"
 )
 
@@ -44,8 +46,24 @@ func (g *Grid) FindEmpty() (int, int, bool) {
 	return -1, -1, false
 }
 
+// newRNG returns a random source seeded from the OS. Each generation gets its
+// own source, so concurrent callers never share one. The seed must not come
+// from the clock: on some systems consecutive reads return the same time,
+// which made back-to-back puzzles identical.
+func newRNG() *rand.Rand {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		panic("sudoku: no randomness source: " + err.Error())
+	}
+	return rand.New(rand.NewSource(int64(binary.LittleEndian.Uint64(b[:]))))
+}
+
 // GenerateSolved builds a full valid solved grid (randomized).
-func GenerateSolved() Grid {
+func GenerateSolved() Grid { return generateSolved(newRNG()) }
+
+// generateSolved builds a solved grid, drawing all randomness from rng so the
+// same seed always gives the same grid.
+func generateSolved(rng *rand.Rand) Grid {
 	var g Grid
 	var fill func(int, int) bool
 	fill = func(r, c int) bool {
@@ -56,7 +74,7 @@ func GenerateSolved() Grid {
 		if nc == size {
 			nr, nc = r+1, 0
 		}
-		perm := rand.Perm(9)
+		perm := rng.Perm(9)
 		for _, x := range perm {
 			v := x + 1
 			if g.IsSafe(r, c, v) {
@@ -104,10 +122,11 @@ func SolveCount(g *Grid, limit int) int {
 
 // MakeUniquePuzzle removes cells while preserving uniqueness (target clues).
 func MakeUniquePuzzle(targetClues int) (puzzle Grid, solution Grid) {
+	rng := newRNG()
 	for {
 		solved := GenerateSolved()
 		p := solved.Clone()
-		order := rand.Perm(81)
+		order := rng.Perm(81)
 		removed := 0
 		goalRemove := 81 - targetClues
 		for _, idx := range order {

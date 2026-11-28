@@ -24,7 +24,7 @@ const MaxScores = 5
 const maxFileBytes = 1 << 20
 
 // Difficulties are the leaderboard keys, in display order.
-var Difficulties = []string{"Easy", "Medium", "Hard"}
+var Difficulties = []string{sudoku.Easy, sudoku.Medium, sudoku.Hard, sudoku.Daily}
 
 // Replaceable in tests.
 var (
@@ -118,15 +118,31 @@ func Load() Leaderboard {
 	}
 	lb := empty()
 	for _, d := range Difficulties {
-		scores := raw[d]
-		if len(scores) > MaxScores {
-			scores = scores[:MaxScores]
+		kept := make([]Score, 0, MaxScores)
+		for _, sc := range raw[d] {
+			if len(kept) == MaxScores {
+				break
+			}
+			if plausibleScore(sc) {
+				kept = append(kept, sc)
+			}
 		}
-		kept := make([]Score, 0, len(scores))
-		lb[d] = append(kept, scores...)
+		lb[d] = kept
 	}
 	return lb
 }
+
+// plausibleScore rejects entries no real game can produce, such as negative
+// or absurd times, so a tampered file cannot show or sort them.
+func plausibleScore(sc Score) bool {
+	return sc.Seconds >= 0 && sc.Seconds <= maxScoreSeconds &&
+		sc.Errors >= 0 && sc.Errors <= sudoku.MaxErrors &&
+		sc.Hints >= 0 && sc.Hints <= sudoku.MaxHints
+}
+
+// maxScoreSeconds is the longest game the app accepts as a score. It matches
+// the longest saved game the app will restore.
+const maxScoreSeconds = 1000 * 3600
 
 // writeAtomic writes data via a temp file + rename so a crash mid-write
 // cannot destroy the previous contents.

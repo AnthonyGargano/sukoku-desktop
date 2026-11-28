@@ -222,6 +222,21 @@ func TestLoad_CapsScoresAndDropsUnknownDifficulties(t *testing.T) {
 	}
 }
 
+func TestLoad_DropsImpossibleScores(t *testing.T) {
+	useDirs(t)
+	raw := `{"Medium":[{"seconds":-5,"errors":0,"hints":0},{"seconds":120,"errors":9,"hints":0},{"seconds":120,"errors":1,"hints":3},{"seconds":200,"errors":0,"hints":0}]}`
+	if err := os.MkdirAll(filepath.Dir(Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := Load()[sudoku.Medium]
+	if len(got) != 2 || got[0].Seconds != 120 || got[1].Seconds != 200 {
+		t.Fatalf("impossible scores should be dropped, got %+v", got)
+	}
+}
+
 func TestLoad_RejectsOversizedFile(t *testing.T) {
 	useDirs(t)
 	huge := make([]byte, maxFileBytes+10)
