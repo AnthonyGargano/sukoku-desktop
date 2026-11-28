@@ -28,16 +28,6 @@ A native desktop Sudoku game built with [Go](https://go.dev/) and [Fyne v2](http
 
 ---
 
-## Screenshots
-
-> *(Medium theme shown)*
-
-| Board in play | Game Over |
-|---|---|
-| ![Sudoku board](.github/screenshot_board.png) | ![Game Over](.github/screenshot_gameover.png) |
-
----
-
 ## Requirements
 
 | Tool | Version |
