@@ -100,6 +100,7 @@ type AppState struct {
 	shiftHeld   bool // Shift+digit enters a note
 	generating  bool
 	btnDaily    *widget.Button
+	dailyStars  *widget.Label
 	btnStats    *widget.Button
 	btnNumFirst *widget.Button
 	numberFirst bool         // palette arms a digit; tapping a cell places it
@@ -504,7 +505,13 @@ func (s *AppState) startGame(g *sudoku.Game) {
 	s.selected = nil
 	title := "Sudoku — " + g.Difficulty()
 	if day := g.DailyDate(); day != "" {
-		title += " " + day
+		stars := starText(g.Stars())
+		title += " " + day + "  " + stars
+		if s.dailyStars != nil {
+			s.dailyStars.SetText("Difficulty " + stars)
+		}
+	} else if s.dailyStars != nil {
+		s.dailyStars.SetText("")
 	}
 	if g.Mode() == sudoku.CheckConflicts {
 		title += " (conflicts only)"
@@ -701,10 +708,22 @@ func (s *AppState) onPalette(v int) {
 func (s *AppState) makeModeBar() *fyne.Container {
 	s.btnDaily = widget.NewButton("Daily puzzle", func() { s.onDaily() })
 	s.btnDaily.Importance = widget.HighImportance
+	s.dailyStars = widget.NewLabel("")
 	s.btnStats = widget.NewButton("Stats", func() { s.onStats() })
 	s.btnNumFirst = widget.NewButton("Number first: OFF", func() { s.onNumberFirst() })
 	s.btnNumFirst.Importance = widget.MediumImportance
-	return container.NewHBox(s.btnDaily, s.btnStats, widget.NewSeparator(), s.btnNumFirst, layout.NewSpacer())
+	return container.NewHBox(s.btnDaily, s.dailyStars, s.btnStats, widget.NewSeparator(), s.btnNumFirst, layout.NewSpacer())
+}
+
+// starText draws a 1-to-5 rating. Five filled stars is the hardest puzzle.
+func starText(n int) string {
+	if n < 1 {
+		n = 1
+	}
+	if n > 5 {
+		n = 5
+	}
+	return strings.Repeat("★", n) + strings.Repeat("☆", 5-n)
 }
 
 // startClock refreshes the clock label for the life of the app. The model

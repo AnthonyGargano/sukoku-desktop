@@ -68,6 +68,9 @@ func TestNewDailyGame_Metadata(t *testing.T) {
 	if g.Difficulty() != Daily || g.DailyDate() != "2026-11-28" {
 		t.Fatalf("difficulty=%q daily=%q", g.Difficulty(), g.DailyDate())
 	}
+	if s := g.Stars(); s < 3 || s > 5 {
+		t.Fatalf("daily stars = %d, want 3 to 5", s)
+	}
 	if !g.Active() || g.HintsLeft() != MaxHints {
 		t.Fatal("a new daily game should be active with full hints")
 	}

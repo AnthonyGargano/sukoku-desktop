@@ -38,6 +38,23 @@ func (t Technique) String() string {
 	}
 }
 
+// Stars rates a technique from 1 to 5. Five is the hardest grade these
+// techniques can report.
+func (t Technique) Stars() int {
+	switch {
+	case t <= TechNakedSingle:
+		return 1
+	case t == TechHiddenSingle:
+		return 2
+	case t == TechPointing:
+		return 3
+	case t == TechClaiming:
+		return 4
+	default:
+		return 5
+	}
+}
+
 type cellPos struct{ r, c int }
 
 // units lists the 27 houses: rows 0-8, columns 9-17, boxes 18-26 (reading order).

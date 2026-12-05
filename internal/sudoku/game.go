@@ -217,6 +217,10 @@ func inBounds(r, c int) bool { return r >= 0 && r < size && c >= 0 && c < size }
 // Difficulty is the difficulty this game was started with.
 func (g *Game) Difficulty() string { return g.difficulty }
 
+// Stars rates the original puzzle from 1 to 5 by the hardest technique it
+// needs. Five is the hardest.
+func (g *Game) Stars() int { return Grade(g.puzzle).Stars() }
+
 // Mode is the checking mode this game was started with.
 func (g *Game) Mode() CheckMode { return g.mode }
 

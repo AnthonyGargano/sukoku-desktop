@@ -180,6 +180,15 @@ func TestGrade(t *testing.T) {
 	}
 }
 
+func TestTechniqueStars(t *testing.T) {
+	want := []int{1, 1, 2, 3, 4, 5, 5}
+	for tech := TechNone; tech <= TechBeyond; tech++ {
+		if got := tech.Stars(); got != want[tech] {
+			t.Errorf("%v stars = %d, want %d", tech, got, want[tech])
+		}
+	}
+}
+
 func TestTechniqueString(t *testing.T) {
 	for tech := TechNone; tech <= TechBeyond; tech++ {
 		if tech.String() == "" {
